@@ -1,140 +1,92 @@
+//go:build e2e
+// +build e2e
+
+/*
+Copyright 2025.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
 package e2e
 
 import (
-	"context"
 	"fmt"
 	"os"
 	"os/exec"
-	"path"
 	"testing"
-	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
-	apiextv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
-	apiextcs "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/client-go/kubernetes/scheme"
-	"k8s.io/client-go/rest"
-	"k8s.io/client-go/tools/clientcmd"
-	kubevirtv1 "kubevirt.io/api/core/v1"
-	"sigs.k8s.io/controller-runtime/pkg/client"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
-	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 
-	virtualmachinev1 "kubevirt.io/kubevirtbmc/api/v1alpha1"
-	"kubevirt.io/kubevirtbmc/test/util"
-)
-
-const (
-	timeout  = time.Second * 60
-	interval = time.Millisecond * 250
+	"kubevirt.io/kubevirtbmc/test/utils"
 )
 
 var (
-	skipCertManagerInstall        = os.Getenv("CERT_MANAGER_INSTALL_SKIP") == "true"
+	// Optional Environment Variables:
+	// - CERT_MANAGER_INSTALL_SKIP=true: Skips CertManager installation during test setup.
+	// These variables are useful if CertManager is already installed, avoiding
+	// re-installation and conflicts.
+	skipCertManagerInstall = os.Getenv("CERT_MANAGER_INSTALL_SKIP") == "true"
+	// isCertManagerAlreadyInstalled will be set true when CertManager CRDs be found on the cluster
 	isCertManagerAlreadyInstalled = false
 
-	controllerManagerImage = fmt.Sprintf("starbops/virtbmc-controller:%s", func() string {
-		if tag := os.Getenv("TAG"); tag != "" {
-			return tag
-		}
-		return "dev"
-	}())
-	agentImage = fmt.Sprintf("starbops/virtbmc:%s", func() string {
-		if tag := os.Getenv("TAG"); tag != "" {
-			return tag
-		}
-		return "dev"
-	}())
-
-	config    *rest.Config
-	crdClient *apiextcs.Clientset
-	k8sClient client.Client
+	// projectImage is the name of the image which will be build and loaded
+	// with the code source changes to be tested.
+	projectImage = "example.com/kubevirtbmc:v0.0.1"
 )
 
 // TestE2E runs the end-to-end (e2e) test suite for the project. These tests execute in an isolated,
-// temporary environment to validate project changes with the the purposed to be used in CI jobs.
+// temporary environment to validate project changes with the purpose of being used in CI jobs.
 // The default setup requires Kind, builds/loads the Manager Docker image locally, and installs
 // CertManager.
 func TestE2E(t *testing.T) {
 	RegisterFailHandler(Fail)
-	_, _ = fmt.Fprintf(GinkgoWriter, "Starting KubeVirtBMC end-to-end test suite\n")
-	RunSpecs(t, "E2E Suite")
+	_, _ = fmt.Fprintf(GinkgoWriter, "Starting kubevirtbmc integration test suite\n")
+	RunSpecs(t, "e2e suite")
 }
 
 var _ = BeforeSuite(func() {
-	logf.SetLogger(zap.New(zap.WriteTo(GinkgoWriter), zap.UseDevMode(true)))
+	By("building the manager(Operator) image")
+	cmd := exec.Command("make", "docker-build", fmt.Sprintf("IMG=%s", projectImage))
+	_, err := utils.Run(cmd)
+	ExpectWithOffset(1, err).NotTo(HaveOccurred(), "Failed to build the manager(Operator) image")
 
-	By("loading the built images to the Kind cluster")
-	err := util.LoadImageToKindClusterWithName(controllerManagerImage, agentImage)
-	Expect(err).ToNot(HaveOccurred())
+	// TODO(user): If you want to change the e2e test vendor from Kind, ensure the image is
+	// built and available before running the tests. Also, remove the following block.
+	By("loading the manager(Operator) image on Kind")
+	err = utils.LoadImageToKindClusterWithName(projectImage)
+	ExpectWithOffset(1, err).NotTo(HaveOccurred(), "Failed to load the manager(Operator) image into Kind")
 
-	By("creating the clientsets")
-	config, err = getClientConfig()
-	Expect(err).ToNot(HaveOccurred())
-	crdClient, err = apiextcs.NewForConfig(config)
-	Expect(err).ToNot(HaveOccurred())
-	Expect(kubevirtv1.AddToScheme(scheme.Scheme)).To(Succeed())
-	Expect(virtualmachinev1.AddToScheme(scheme.Scheme)).To(Succeed())
-	k8sClient, err = client.New(config, client.Options{Scheme: scheme.Scheme})
-	Expect(err).ToNot(HaveOccurred())
-
-	By("creating the VirtualMachine CRD")
-	err = util.CreateOrUpdateCRD(crdClient, "../../config/kubevirt-crd/kubevirt.io_virtualmachines.yaml")
-	Expect(err).ToNot(HaveOccurred())
-	Eventually(func() bool {
-		crd, err := crdClient.ApiextensionsV1().CustomResourceDefinitions().Get(
-			context.TODO(),
-			"virtualmachines.kubevirt.io",
-			metav1.GetOptions{},
-		)
-		if err != nil {
-			return false
-		}
-		for _, cond := range crd.Status.Conditions {
-			if cond.Type == apiextv1.Established && cond.Status == apiextv1.ConditionTrue {
-				return true
-			}
-		}
-		return false
-	}, timeout, interval).Should(BeTrue())
-
+	// The tests-e2e are intended to run on a temporary cluster that is created and destroyed for testing.
+	// To prevent errors when tests run in environments with CertManager already installed,
+	// we check for its presence before execution.
+	// Setup CertManager before the suite if not skipped and if not already installed
 	if !skipCertManagerInstall {
-		By("checking if cert-manager is installed already")
-		isCertManagerAlreadyInstalled = util.IsCertManagerCRDsInstalled()
+		By("checking if cert manager is installed already")
+		isCertManagerAlreadyInstalled = utils.IsCertManagerCRDsInstalled()
 		if !isCertManagerAlreadyInstalled {
-			_, _ = fmt.Fprintf(GinkgoWriter, "Installing cert-manager...\n")
-			err = util.InstallCertManager()
-			Expect(err).ToNot(HaveOccurred())
+			_, _ = fmt.Fprintf(GinkgoWriter, "Installing CertManager...\n")
+			Expect(utils.InstallCertManager()).To(Succeed(), "Failed to install CertManager")
 		} else {
-			_, _ = fmt.Fprintf(GinkgoWriter, "WARNING: cert-manager is already installed. Skipping installation...\n")
+			_, _ = fmt.Fprintf(GinkgoWriter, "WARNING: CertManager is already installed. Skipping installation...\n")
 		}
 	}
-
-	By("deploying the controller-manager")
-	cmd := exec.Command("make", "deploy", fmt.Sprintf("IMG=%s", controllerManagerImage))
-	_, err = util.Run(cmd)
-	Expect(err).ToNot(HaveOccurred())
 })
 
 var _ = AfterSuite(func() {
-	var err error
-
-	By("undeploying the controller-manager")
-	cmd := exec.Command("make", "undeploy")
-	_, _ = util.Run(cmd)
-
+	// Teardown CertManager after the suite if not skipped and if it was not already installed
 	if !skipCertManagerInstall && !isCertManagerAlreadyInstalled {
-		_, _ = fmt.Fprintf(GinkgoWriter, "Uninstalling cert-manager...\n")
-		util.UninstallCertManager()
+		_, _ = fmt.Fprintf(GinkgoWriter, "Uninstalling CertManager...\n")
+		utils.UninstallCertManager()
 	}
-
-	By("deleting VirtualMachine CRD")
-	err = util.DeleteCRD(crdClient, "../../config/kubevirt-crd/kubevirt.io_virtualmachines.yaml")
-	Expect(err).ToNot(HaveOccurred())
 })
-
-func getClientConfig() (*rest.Config, error) {
-	return clientcmd.BuildConfigFromFlags("", path.Join(os.Getenv("HOME"), ".kube", "config"))
-}
